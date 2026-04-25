@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+pydantic
+pytest
+httpx
+pydantic_settings
+aiologger
+pytest-asyncio
+pypdfium2
+openpyxl
+htmldocx
+fpdf2
+pillow
+#-req-#######
+
+#-req-#######

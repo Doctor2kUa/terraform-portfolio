@@ -1,0 +1,4 @@
+aioboto3>=12.0.0
+botocore
+pydantic
+aiologger

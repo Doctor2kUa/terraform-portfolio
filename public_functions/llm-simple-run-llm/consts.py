@@ -1,0 +1,1 @@
+RESPONSE_STRUCTURE_INPUT_ARG = "response_dict"

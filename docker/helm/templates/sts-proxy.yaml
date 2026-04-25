@@ -1,0 +1,109 @@
+{{- $cm_present := lookup "v1" "ConfigMap" .Release.Namespace (printf "integration-%s-config" .Values.name) -}}
+
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: proxy-{{ .Values.name }}
+  namespace: {{ .Values.namespace | default .Release.Namespace }}
+spec:
+  serviceName: proxy-{{ .Values.name }}-headless
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: proxy-{{ .Values.name }}
+  template:
+    metadata:
+      labels:
+        app: proxy-{{ .Values.name }}
+    spec:
+    {{- if .Values.function_nodepool }}
+      nodeSelector:
+        {{ .Values.function_nodepool.name }}: "{{ .Values.function_nodepool.value }}"
+    {{- end }}
+      imagePullSecrets:
+        - name: {{ default "regcred" .Values.pullsecrets.name | quote }}
+      containers:
+        - name: proxy
+          image: "{{ .Values.image.proxy }}"
+          ports:
+            - containerPort: 8000
+          env:
+            - name: APP_NAME
+              value: "proxy-{{ .Values.name }}"
+            - name: ENVIRONMENT_NAME
+              value: {{ .Values.env.name }}
+            - name: LOGGER_OTLP_ENDPOINT
+              value: "http://elk.gart.technology:8200"
+            - name: MINIO_ACCESS_ID
+              valueFrom:
+                secretKeyRef:
+                  name: minio
+                  key: minio-user
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio
+                  key: minio-secret
+            - name: MINIO_STORAGE_URL
+              value: "minio.minio.svc.cluster.local:9000"
+            - name: MINIO_BUCKET_NAME
+              value: "core-bucket"
+            - name: EXECUTOR_RABBITMQ_ERLANG_COOKIE
+              valueFrom:
+                secretKeyRef:
+                  name: corev4-exec-rabbitmq
+                  key: rabbitmq-erlang-cookie
+            - name: EXECUTOR_RABBITMQ_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: corev4-exec-rabbitmq
+                  key: rabbitmq-password
+            - name: FUNCTION_RABBITMQ_ERLANG_COOKIE
+              valueFrom:
+                secretKeyRef:
+                  name: corev4-functions-rabbitmq
+                  key: rabbitmq-erlang-cookie
+            - name: FUNCTION_RABBITMQ_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: corev4-functions-rabbitmq
+                  key: rabbitmq-password
+            - name: FUNCTION_PROXY_UID
+              value: "{{ .Values.name }}"
+            - name: PROXY_SUFFIX
+              value: ".proxy-{{ .Values.name }}-headless.{{ .Values.namespace | default .Release.Namespace }}.svc.cluster.local"
+            - name: PROXY_PORT
+              value: "8000"
+            - name: FUNCTION_PROXY_FUNCTION_URL_BASE
+              value: "http://function-{{ .Values.name }}-service.{{ .Values.namespace | default .Release.Namespace }}.svc.cluster.local:8099"
+            - name: FUNCTION_PROXY_PROXY_URL_BASE
+              value: "http://proxy-{{ .Values.name }}-headless:8000"
+            {{- if $cm_present }}
+            - name: INTEGRATION_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ printf "integration-%s-config" .Values.name }}
+                  key: INTEGRATION_URL
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: proxy-config
+          readinessProbe:
+            httpGet:
+              path: /healthcheck
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthcheck
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              memory: "{{ .Values.resources.proxy.requests.memory }}"
+              cpu:    "{{ .Values.resources.proxy.requests.cpu }}"
+            limits:
+              memory: "{{ .Values.resources.proxy.limits.memory }}"
+              cpu:    "{{ .Values.resources.proxy.limits.cpu }}"

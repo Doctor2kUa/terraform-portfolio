@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: function-{{ .Values.name }}-service
+  namespace: {{ .Values.namespace | default .Release.Namespace }}
+spec:
+  selector:
+    app: function-{{ .Values.name }}
+  ports:
+    - protocol: TCP
+      port: 8099
+      targetPort: 8099

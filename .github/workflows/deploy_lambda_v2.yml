@@ -1,0 +1,561 @@
+name: "Terraform CI/CD"
+
+on:
+  push:
+    branches:
+      - 'version/core-*'
+      - 'version/core-prv?-?-?'
+
+concurrency:
+  group: lambda-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TF_WORKING_DIR: "terraform/aws_functions/functions"
+  DOMAIN_SUFFIX: ".gart.technology"
+  S3_BUCKET: ${{ secrets.S3_BUCKET }}
+
+jobs:
+  detect-folders:
+    runs-on: self-hosted
+    outputs:
+      folders: ${{ steps.list.outputs.folders }}
+      branch_name: ${{ steps.branch.outputs.branch_name }}
+      branch_version: ${{ steps.set_branch.outputs.branch_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check wrapper presence
+        shell: bash
+        run: |
+          if [[ ! -d function_wrapper/_system ]]; then
+            echo "::error::Missing required directory function_wrapper/_system"; exit 1;
+          fi
+        
+      - name: Determine BRANCH_NAME
+        id: set_branch
+        shell: bash
+        run: |
+          RAW="${GITHUB_REF_NAME}"
+          CLEAN=$(echo "$RAW" | cut -d'/' -f2-)
+          echo "branch_version=$CLEAN" >> "$GITHUB_OUTPUT"
+
+
+      - name: Extract and lowercase branch name
+        id: branch
+        run: |
+          RAW="${{ github.ref_name }}"
+          SAFE=$(echo "$RAW" | tr '[:upper:]' '[:lower:]' | tr '/' '-')
+          echo "branch_name=$SAFE" >> "$GITHUB_OUTPUT"
+
+      - name: List ALL function folders under public_functions (no empty JSON items)
+        id: list
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t ARR < <(ls -1d public_functions/*/ 2>/dev/null \
+            | sed 's#^public_functions/##;s#/$##' | sort -u)
+          if [ ${#ARR[@]} -eq 0 ]; then
+            FOLDERS_JSON="[]"
+          else
+            FOLDERS_JSON="["
+            for f in "${ARR[@]}"; do FOLDERS_JSON+="\"${f}\","; done
+            FOLDERS_JSON="${FOLDERS_JSON%,}]"
+          fi
+          echo "folders=$FOLDERS_JSON" >> "$GITHUB_OUTPUT"
+
+  build:
+    runs-on: self-hosted
+    needs: [detect-folders, get_change_objects]
+    if: ${{ needs.get_change_objects.outputs.has_added_or_modified == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        folder: ${{ fromJson(needs.get_change_objects.outputs.added_or_modified_json) }}
+    env:
+      PYTHON_VERSION: "3.11"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Add wrapper
+        run: |
+          rm build_lambda.sh || true
+          cp -r function_wrapper/* public_functions/${{ matrix.folder }}/
+          ls -la public_functions/${{ matrix.folder }}
+          ls -la public_functions/${{ matrix.folder }}/_system/
+
+      - name: Prepare build dirs
+        working-directory: public_functions/${{ matrix.folder }}
+        run: |
+          rm -rf lambda-package lambda-layer lambda-deployment-package.zip ${{ matrix.folder }}-layer.zip || true
+          mkdir -p lambda-package lambda-layer/python
+
+      - name: Install dependencies into layer
+        working-directory: public_functions/${{ matrix.folder }}
+        run: |
+          set -euo pipefail
+          if [ -f requirements.txt ]; then
+            pip install --no-compile --prefer-binary -r requirements.txt -t lambda-layer/python
+          else
+            echo "::notice::No requirements.txt found for ${{ matrix.folder }}"
+          fi
+          if [ -f _system/requirements.system.txt ]; then
+            pip install --no-compile --prefer-binary -r _system/requirements.system.txt -t lambda-layer/python
+          else
+            echo "::notice::No _system/requirements.system.txt found for ${{ matrix.folder }}"
+          fi
+          find lambda-layer/python -type d \( -name "tests" -o -name "__pycache__" \) -prune -exec rm -rf {} +
+          find lambda-layer/python -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete
+          find lambda-layer/python -type d -name "*.dist-info" -exec rm -rf {} +
+          command -v strip && find lambda-layer/python -type f -name "*.so" -exec strip -s {} + || true
+
+      - name: Zip dependency layer
+        working-directory: public_functions/${{ matrix.folder }}
+        run: |
+          cd lambda-layer
+          zip -r -9 -q ../${{ matrix.folder }}-layer.zip .
+
+      - name: Show layer size
+        working-directory: public_functions/${{ matrix.folder }}
+        run: |
+          du -h "${{ matrix.folder }}-layer.zip"
+          du -sh lambda-layer/python || true
+
+      - name: Copy project files
+        working-directory: public_functions/${{ matrix.folder }}
+        shell: bash
+        run: |
+          rsync -av \
+            --exclude='README.md' \
+            --exclude='requirements.txt' \
+            --exclude='_system/requirements.system.txt' \
+            --exclude='lambda-package' \
+            --exclude='lambda-layer' \
+            --exclude='*-layer.zip' \
+            --exclude='__pycache__' \
+            --exclude='.git' \
+            ./ lambda-package/
+
+      - name: Zip package
+        working-directory: public_functions/${{ matrix.folder }}
+        run: |
+          cd lambda-package
+          zip -r -9 -q ../${{ matrix.folder }}-package.zip . -x "__pycache__/*" "*.pyc" "*.pyo"
+
+      - name: Show artifact size
+        working-directory: public_functions/${{ matrix.folder }}
+        run: |
+          du -h "${{ matrix.folder }}-package.zip"
+          du -sh lambda-package || true
+
+      - name: Append artifact summary
+        working-directory: public_functions/${{ matrix.folder }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITHUB_STEP_SUMMARY:-}" ]; then
+            exit 0
+          fi
+
+          layer_zip="${{ matrix.folder }}-layer.zip"
+          code_zip="${{ matrix.folder }}-package.zip"
+
+          layer_zip_size=$(du -h "$layer_zip" | cut -f1)
+          if [ -d lambda-layer/python ]; then
+            layer_dir_size=$(du -sh lambda-layer/python | cut -f1)
+            layer_pkg_count=$(find lambda-layer/python -maxdepth 1 -mindepth 1 -type d | wc -l | tr -d ' ')
+          else
+            layer_dir_size="0B"
+            layer_pkg_count="0"
+          fi
+
+          code_zip_size=$(du -h "$code_zip" | cut -f1)
+          if [ -d lambda-package ]; then
+            code_dir_size=$(du -sh lambda-package | cut -f1)
+            code_file_count=$(find lambda-package -type f | wc -l | tr -d ' ')
+          else
+            code_dir_size="0B"
+            code_file_count="0"
+          fi
+
+          {
+            echo "### `${{ matrix.folder }}`"
+            echo ""
+            echo "- Layer zip: ${layer_zip_size}"
+            echo "  - Unpacked: ${layer_dir_size}" "(${layer_pkg_count} dirs)"
+            echo "- Code zip: ${code_zip_size}"
+            echo "  - Unpacked: ${code_dir_size}" "(${code_file_count} files)"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4.3.1
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'eu-central-1' }}
+
+      - name: Upload code artifact to S3
+        run: |
+          aws s3 cp public_functions/${{ matrix.folder }}/${{ matrix.folder }}-package.zip \
+            s3://$S3_BUCKET/${{ needs.detect-folders.outputs.branch_name }}/${{ matrix.folder }}-package.zip
+
+      - name: Upload dependency layer to S3
+        run: |
+          aws s3 cp public_functions/${{ matrix.folder }}/${{ matrix.folder }}-layer.zip \
+            s3://$S3_BUCKET/${{ needs.detect-folders.outputs.branch_name }}/${{ matrix.folder }}-layer.zip
+
+
+  nothing-to-build:
+    runs-on: ubuntu-latest
+    needs: get_change_objects
+    if: ${{ needs.get_change_objects.outputs.has_added_or_modified != 'true' }}
+    steps:
+      - run: echo "No changes under public_functions/, skipping build."
+
+  manifest:
+    runs-on: ubuntu-latest
+    needs: [detect-folders, build, get_change_objects]
+    if: ${{ needs.get_change_objects.outputs.has_added_or_modified == 'true' }}
+    steps:
+      - name: Checkout (to list public_functions)
+        uses: actions/checkout@v4
+
+      - name: List function folders (bash)
+        run: |
+         ls -1d public_functions/*/ | xargs -n1 basename > functions.txt
+         echo "Listed functions:"; cat functions.txt
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4.3.1
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'eu-central-1' }}
+
+      # ✅ changed: put artifacts into TF_WORKING_DIR
+      - name: Download artifacts from S3
+        run: |
+              mkdir -p "${{ env.TF_WORKING_DIR }}/artifacts/${{ needs.detect-folders.outputs.branch_name }}"
+                aws s3 sync "s3://${{ env.S3_BUCKET }}/${{ needs.detect-folders.outputs.branch_name }}/" \
+                "${{ env.TF_WORKING_DIR }}/artifacts/${{ needs.detect-folders.outputs.branch_name }}/"
+
+      - name: Generate function_list.txt (bash only) in TF_WORKING_DIR
+        env:
+          BRANCH: ${{ needs.detect-folders.outputs.branch_name }}
+          TF_WORKING_DIR: ${{ env.TF_WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          : > "${TF_WORKING_DIR}/function_list.txt"
+          while IFS= read -r fn; do
+            [ -z "$fn" ] && continue
+            # NOTE: path is now RELATIVE to ${TF_WORKING_DIR}
+            zip_path="artifacts/${BRANCH}/${fn}-package.zip"
+            layer_path="artifacts/${BRANCH}/${fn}-layer.zip"
+            if [ -f "${TF_WORKING_DIR}/${zip_path}" ]; then
+              entry="name=${fn}, lambda_zip_path=${zip_path}"
+              if [ -f "${TF_WORKING_DIR}/${layer_path}" ]; then
+                entry="${entry}, lambda_layer_zip_path=${layer_path}"
+              else
+                echo "::warning:: No layer artifact zip found for ${fn} at ${TF_WORKING_DIR}/${layer_path}"
+              fi
+              echo "$entry" >> "${TF_WORKING_DIR}/function_list.txt"
+            else
+              echo "::warning:: No artifact zip found for ${fn} at ${TF_WORKING_DIR}/${zip_path}"
+            fi
+          done < functions.txt
+          echo "===== function_list.txt ====="
+          cat "${TF_WORKING_DIR}/function_list.txt"
+          
+      - name: Generate tfvars (from function_list.txt) in TF_WORKING_DIR
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        env:
+          HANDLER: lambda_function.lambda_handler
+          RUNTIME: python3.11
+        run: |
+          python3 - << 'PY'
+          import os, json
+          handler = os.getenv('HANDLER', 'lambda_function.lambda_handler')
+          runtime = os.getenv('RUNTIME', 'python3.11')
+          manifest = {"function_list": {}}
+          with open('function_list.txt') as f:
+              for line in f:
+                  line = line.strip()
+                  if not line or line.startswith('#'): continue
+                  kv = dict(p.strip().split('=',1) for p in line.split(',') if '=' in p)
+                  fn  = kv.get('name'); pth = kv.get('lambda_zip_path')
+                  if fn and pth:
+                      manifest["function_list"][fn] = {
+                          "lambda_handler": handler,
+                          "lambda_runtime": runtime,
+                          "lambda_zip_path": pth
+                      }
+                      layer_pth = kv.get('lambda_layer_zip_path')
+                      if layer_pth:
+                          manifest["function_list"][fn]["lambda_layer_zip_path"] = layer_pth
+          with open('variables.tfvars.json','w') as fp:
+              json.dump(manifest, fp, indent=2)
+          print(open('variables.tfvars.json').read())
+          PY
+
+      - name: Upload tfvars to S3
+        run: |
+          aws s3 cp ${{ env.TF_WORKING_DIR }}/variables.tfvars.json \
+            s3://$S3_BUCKET/${{ needs.detect-folders.outputs.branch_name }}/variables.tfvars.json
+
+
+  terraform:
+    name: "Terraform Plan & Apply"
+    runs-on: self-hosted
+    needs: [manifest, detect-folders, get_change_objects]
+    env:
+      ENVIRONMENT: ${{ needs.detect-folders.outputs.branch_version }}
+      AWS_REGION: ${{ secrets.AWS_REGION || 'eu-central-1' }}
+      TF_STATE_BUCKET: "gart-core-terraform-state-bucket"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: '1.5.7'
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4.3.1
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download ALL artifacts from S3 (FIRST)
+        run: |
+          # Create directory structure
+          mkdir -p ${{ env.TF_WORKING_DIR }}/artifacts/${{ needs.detect-folders.outputs.branch_name }}
+          
+          # Download ALL zip files
+          aws s3 sync s3://${{ env.S3_BUCKET }}/${{ needs.detect-folders.outputs.branch_name }}/ \
+            ${{ env.TF_WORKING_DIR }}/artifacts/${{ needs.detect-folders.outputs.branch_name }}/ \
+            --exclude="*" --include="*.zip"
+          
+          # Download tfvars file
+          aws s3 cp s3://${{ env.S3_BUCKET }}/${{ needs.detect-folders.outputs.branch_name }}/variables.tfvars.json \
+            ${{ env.TF_WORKING_DIR }}/variables.tfvars.json
+
+      - name: Verify artifacts exist before Terraform
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          echo "Checking if artifacts exist..."
+          ls -la artifacts/${{ needs.detect-folders.outputs.branch_name }}/ || echo "No artifacts directory"
+          find . -name "*.zip" -exec echo "Found: {}" \; || echo "No zip files found"
+
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -input=false \
+            -reconfigure \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="key=terraform/terraform/function_${{ needs.detect-folders.outputs.branch_name }}_terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}"
+
+      - name: Terraform Format Check
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform fmt -recursive -check
+
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        env:
+          TF_VAR_function_name: ${{ github.event.inputs.function_name || 'vasya' }}
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform plan -out=tfplan -var-file=variables.tfvars.json -var="release_version=${{ needs.detect-folders.outputs.branch_version }}"
+
+      - name: Terraform Apply
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform apply -auto-approve tfplan
+      
+#      - name: Terraform Destroy (on failure)
+#        if: failure()   # выполнится только если apply упал
+#        working-directory: ${{ env.TF_WORKING_DIR }}
+#        run: terraform destroy -auto-approve -var-file=variables.tfvars.json -var="release_version=${{ needs.detect-folders.outputs.branch_version }}"
+
+      - name: Compute sanitized ref
+        id: ref_terraform
+        shell: bash
+        run: |
+          RAW="${GITHUB_REF_NAME}"
+          echo "REF_NO_PREFIX=${RAW#version/}" >> "$GITHUB_ENV"
+          echo "ref_no_prefix=${RAW#version/}" >> "$GITHUB_OUTPUT"
+
+      - name: Notify build success 
+        env:
+          REGISTRY_URL: ${{ format('{0}{1}', env.REF_NO_PREFIX, env.DOMAIN_SUFFIX) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for FUNCTION_NAME in ${{ needs.get_change_objects.outputs.added_or_modified }}; do
+            echo "Notifying BUILD_SUCCESS for: ${FUNCTION_NAME}"
+              curl -X POST \
+              "https://${REGISTRY_URL}/api/v1/set_deployed_status_to_function" \
+              -H "accept: application/json" \
+              -H "Content-Type: application/json" \
+              -d "{\"function_uid\":\"${FUNCTION_NAME}\",\"status\":\"BUILD_SUCCESS\"}"
+              echo
+            done
+
+  get_change_objects:
+    runs-on: self-hosted
+    outputs:
+      added_or_modified: ${{ steps.detect.outputs.added_or_modified }}
+      added_or_modified_json: ${{ steps.detect.outputs.added_or_modified_json }}
+      deleted: ${{ steps.detect.outputs.deleted }}
+      has_added_or_modified: ${{ steps.detect.outputs.has_added_or_modified }}
+      has_deleted: ${{ steps.detect.outputs.has_deleted }}
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v3
+        with:
+          fetch-depth: 0
+
+      - name: Detect folder changes
+        id: detect
+        run: |
+          set -euo pipefail
+          BEFORE="${{ github.event.before }}"
+          AFTER="${{ github.sha }}"
+
+          # find changed folder (or empty)
+          ADDED_OR_MODIFIED=$(git diff --name-only --diff-filter=AMR "$BEFORE" "$AFTER" \
+            | grep '^public_functions/' | cut -d/ -f2 | sort -u | uniq || true)
+          DELETED=$(git diff --name-only --diff-filter=D "$BEFORE" "$AFTER" \
+            | grep '^public_functions/' | cut -d/ -f2 | sort -u | uniq  || true)
+
+          # trim any accidental whitespace
+          ADDED_OR_MODIFIED=$(echo "$ADDED_OR_MODIFIED" | xargs)
+          DELETED=$(echo "$DELETED" | xargs)
+
+          export ADDED_OR_MODIFIED
+          ADDED_OR_MODIFIED_JSON=$(python3 -c 'import json, os; value = os.getenv("ADDED_OR_MODIFIED", ""); print(json.dumps([item for item in value.split() if item]))')
+
+          # write clean values to outputs
+          echo "added_or_modified=$ADDED_OR_MODIFIED" >> "$GITHUB_OUTPUT"
+          echo "added_or_modified_json=$ADDED_OR_MODIFIED_JSON" >> "$GITHUB_OUTPUT"
+          echo "deleted=$DELETED" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "$ADDED_OR_MODIFIED" ]]; then
+            echo "has_added_or_modified=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_added_or_modified=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ -n "$DELETED" ]]; then
+            echo "has_deleted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_deleted=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  notify_build_started:
+    runs-on: self-hosted
+    needs: get_change_objects
+    if: needs.get_change_objects.outputs.has_added_or_modified == 'true'
+    env:
+      PYTHON_VERSION: "3.11"
+    steps:
+      - name: Compute sanitized ref
+        id: ref_started
+        shell: bash
+        run: |
+          RAW="${GITHUB_REF_NAME}"
+          echo "REF_NO_PREFIX=${RAW#version/}" >> "$GITHUB_ENV"
+          echo "ref_no_prefix=${RAW#version/}" >> "$GITHUB_OUTPUT"
+
+      - name: Notify build started 
+        env:
+          REGISTRY_URL: ${{ format('{0}{1}', env.REF_NO_PREFIX, env.DOMAIN_SUFFIX) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for FUNCTION_NAME in ${{ needs.get_change_objects.outputs.added_or_modified }}; do
+            echo "Notifying BUILD_STARTED for: ${FUNCTION_NAME}"
+              curl -X POST \
+              "https://${REGISTRY_URL}/api/v1/set_deployed_status_to_function" \
+              -H "accept: application/json" \
+              -H "Content-Type: application/json" \
+              -d "{\"function_uid\":\"${FUNCTION_NAME}\",\"status\":\"BUILD_STARTED\"}"
+              echo
+            done
+
+  notify_deployed:
+    runs-on: self-hosted
+    needs: [get_change_objects, notify_build_started, terraform]
+    if: needs.get_change_objects.outputs.has_added_or_modified == 'true'
+    env:
+      PYTHON_VERSION: "3.11"
+    steps:
+      - name: Compute sanitized ref
+        id: ref_deployed
+        shell: bash
+        run: |
+          RAW="${GITHUB_REF_NAME}"
+          echo "REF_NO_PREFIX=${RAW#version/}" >> "$GITHUB_ENV"
+          echo "ref_no_prefix=${RAW#version/}" >> "$GITHUB_OUTPUT"
+
+      - name: Notify deployed success
+        env:
+          REGISTRY_URL: ${{ format('{0}{1}', env.REF_NO_PREFIX, env.DOMAIN_SUFFIX) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for FUNCTION_NAME in ${{ needs.get_change_objects.outputs.added_or_modified }}; do
+            echo "Notifying DEPLOY_SUCCESS for: ${FUNCTION_NAME}"
+              curl -X POST \
+              "https://${REGISTRY_URL}/api/v1/set_deployed_status_to_function" \
+              -H "accept: application/json" \
+              -H "Content-Type: application/json" \
+              -d "{\"function_uid\":\"${FUNCTION_NAME}\",\"status\":\"DEPLOY_SUCCESS\"}"
+              echo
+            done
+
+  notify_function_deleted:
+    runs-on: self-hosted
+    needs: get_change_objects
+    if: needs.get_change_objects.outputs.has_deleted == 'true'
+    steps:
+      - name: Compute sanitized ref
+        id: ref_deleted
+        shell: bash
+        run: |
+          RAW="${GITHUB_REF_NAME}"
+          echo "REF_NO_PREFIX=${RAW#version/}" >> "$GITHUB_ENV"
+          echo "ref_no_prefix=${RAW#version/}" >> "$GITHUB_OUTPUT"
+      - name: Notify function deleted
+        env:
+          REGISTRY_URL: ${{ format('{0}{1}', env.REF_NO_PREFIX, env.DOMAIN_SUFFIX) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for FUNCTION_NAME in ${{ needs.get_change_objects.outputs.deleted }}; do
+            echo "Notifying DELETE for: ${FUNCTION_NAME}"
+            curl -X POST \
+              "https://${REGISTRY_URL}/api/v1/set_deployed_status_to_function" \
+              -H "accept: application/json" \
+              -H "Content-Type: application/json" \
+              -d "{\"function_uid\":\"${FUNCTION_NAME}\",\"status\":\"DELETED\"}"
+            echo
+          done

@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: function-{{ .Values.name }}-deploy
+  namespace: {{ .Values.namespace | default .Release.Namespace }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: function-{{ .Values.name }}
+  template:
+    metadata:
+      labels:
+        app: function-{{ .Values.name }}
+    spec:
+    {{- if .Values.function_nodepool }}
+      nodeSelector:
+        {{ .Values.function_nodepool.name }}: "{{ .Values.function_nodepool.value }}"
+    {{- end }}
+      imagePullSecrets:
+        - name: {{ default "regcred" .Values.pullsecrets.name | quote }}
+      containers:
+        - name: function
+          image: "{{ .Values.image.function }}"
+          ports:
+            - containerPort: 8099
+          readinessProbe:
+            httpGet:
+              path: /healthcheck
+              port: 8099
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthcheck
+              port: 8099
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              memory: "{{ .Values.resources.function.requests.memory }}"
+              cpu: "{{ .Values.resources.function.requests.cpu }}"
+            limits:
+              memory: "{{ .Values.resources.function.limits.memory }}"
+              cpu: "{{ .Values.resources.function.limits.cpu }}"

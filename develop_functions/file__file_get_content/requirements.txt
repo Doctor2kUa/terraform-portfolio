@@ -1,0 +1,13 @@
+fastapi
+uvicorn
+pydantic
+pytest
+httpx
+pydantic_settings
+aiologger
+pytest-asyncio
+markdown_to_json
+python-slugify
+pdf2docx
+python-docx
+

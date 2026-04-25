@@ -1,0 +1,5 @@
+apiVersion: v2
+name: function-chart
+description: A Helm chart for deploying a function with a proxy container and a function sidecar, plus a configurable HPA.
+version: 0.1.0
+appVersion: "1.0"

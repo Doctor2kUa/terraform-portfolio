@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: proxy-{{ .Values.name }}-headless
+  namespace: {{ .Values.namespace | default .Release.Namespace }}
+spec:
+  clusterIP: None
+  selector:
+    app: proxy-{{ .Values.name }}
+  ports:
+    - port: 8000
+      targetPort: 8000

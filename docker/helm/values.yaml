@@ -1,0 +1,44 @@
+# Default values for the chart.
+# You can override the namespace if needed.
+namespace: default
+
+# Deployment-specific settings.
+name: default
+replicaCount: 1
+
+# Container images.
+image:
+  proxy: proxy:latest
+  function: function:latest
+
+function_nodepool:
+  name:  doks.digitalocean.com/node-pool
+  value: corev4-function-pool
+
+# Resource configurations.
+resources:
+  proxy:
+    requests:
+      memory: "196Mi"
+      cpu: "100m"
+    limits:
+      memory: "256Mi"
+      cpu: "300m"
+  function:
+    requests:
+      memory: "128Mi"
+      cpu: "200m"
+    limits:
+      memory: "386Mi"
+      cpu: "400m"
+
+pullsecrets:
+  name: "reg-internal" 
+
+# HPA configuration using default settings.
+hpa:
+  # The HPA will be named as "{{ .Values.name }}-hpa".
+  minReplicas: 1
+  maxReplicas: 5
+  cpuUtilization: 75
+  memoryUtilization: 85

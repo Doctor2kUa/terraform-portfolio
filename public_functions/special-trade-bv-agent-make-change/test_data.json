@@ -1,0 +1,84 @@
+{
+    "cases_list": [
+        {
+            "id": 1,
+            "title": "Coffee Supplier Negotiations",
+            "prompt": "You are managing a coffee shop. A potential coffee supplier approaches you with a partnership offer. Conduct negotiations professionally and gather details about the proposal.",
+            "intro_text": "A representative from a coffee supply company enters your coffee shop and wants to propose a partnership.",
+            "original_case_id": null,
+            "evaluation_prompt_id": 1,
+            "final_evaluation_prompt_id": 1,
+            "is_draft": false,
+            "evaluation_prompt_model_name": "gpt-4o",
+            "final_evaluation_prompt_model_name": "gpt-4o"
+        }
+    ],
+    "personas_list": [
+        {
+            "id": 1,
+            "case_id": 1,
+            "name": "Miguel",
+            "voice": "alloy",
+            "is_draft": false,
+            "persona_description": "Miguel is an experienced coffee shop manager with 8 years of experience. He knows coffee well but sometimes is too blunt in communication with suppliers.",
+            "goal_description": "Find a reliable supplier of quality coffee at a reasonable price, ensure stable deliveries for the coffee shop",
+            "emotions": {
+                "interested": {
+                    "description": "Shows interest in new supplier offers",
+                    "image": "https://example.com/emotions/interested.jpg"
+                },
+                "cautious": {
+                    "description": "Cautious about new partners",
+                    "image": "https://example.com/emotions/cautious.jpg"
+                },
+                "professional": {
+                    "description": "Conducts business negotiations professionally",
+                    "image": "https://example.com/emotions/professional.jpg"
+                }
+            },
+            "actions": {
+                "ask_about_quality": "Ask about coffee origin and quality",
+                "discuss_pricing": "Discuss pricing policy and discounts",
+                "clarify_delivery_terms": "Find out delivery times, volumes, and conditions",
+                "request_samples": "Ask for coffee samples for tasting"
+            }
+        }
+    ],
+    "evaluation_prompts_list": [
+        {
+            "id": 1,
+            "name": "Coffee Supplier Negotiation Assessment",
+            "main_prompt": "Evaluate the quality of coffee supplier negotiations. Pay attention to professionalism, questions asked, and ability to gather necessary information.",
+            "aspects_categories_prompts": {
+                "professionalism": "How professionally does the character conduct negotiations?",
+                "proactivity": "Does the character show initiative in gathering information?",
+                "friendliness": "How friendly and approachable is the character's behavior?"
+            },
+            "is_draft": false
+        }
+    ],
+    "final_evaluation_prompts_list": [
+        {
+            "id": 1,
+            "prompt": "Provide an overall assessment of the dialogue. Did the character successfully conduct effective negotiations with the supplier? What could be improved in their approach?",
+            "is_draft": false
+        }
+    ],
+    "operations": [
+        {
+            "operation": "replace",
+            "entity": "case",
+            "entity_id": 1,
+            "field": "title",
+            "old_value": "Coffee Supplier Negotiations",
+            "new_value": "Advanced Coffee Supplier Negotiations"
+        },
+        {
+            "operation": "add",
+            "entity": "case",
+            "entity_id": 1,
+            "field": null,
+            "new_value": "Person is Miguel"
+        }
+    ]
+}

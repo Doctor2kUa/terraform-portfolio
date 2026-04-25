@@ -1,0 +1,17 @@
+fastapi
+uvicorn
+pydantic
+pytest
+httpx
+pydantic_settings
+aiologger
+pytest-asyncio
+
+langchain-openai
+langchain-core>=0.3.75
+langgraph==0.6.7
+langgraph-prebuilt==0.6.4
+jsonschema
+
+
+#-req-#######
